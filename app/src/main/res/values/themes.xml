@@ -1,0 +1,1 @@
+<resources><style name="Theme.NicPixel" parent="Theme.Material3.DayNight.NoActionBar"><item name="colorPrimary">#565A91</item><item name="colorOnPrimary">#FFFFFF</item><item name="colorSecondary">#5D6072</item><item name="android:windowLightStatusBar">true</item></style></resources>

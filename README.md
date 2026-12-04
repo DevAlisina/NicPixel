@@ -1,21 +1,28 @@
 # NicPixel
 
-NicPixel is an Android cellular network monitor for inspecting signal quality and radio-reported cell information without mobile data or root access.
+An Android cellular network monitor built with Java and Material Components. Inspect radio-reported cells and signal measurements without root or mobile data.
 
-## Requirements
+## Features
 
-- Android 6.0 or later (API 23)
-- A device with cellular radio support
-- Precise location permission and enabled location services
+- Registered and neighboring cell information for GSM, WCDMA, LTE and NR, with limited CDMA and TD-SCDMA support.
+- Live signal chart and manual refresh.
+- Optional local measurement history.
+- Light and dark themes.
 
 ## Build
 
-Use JDK 17, Gradle 8.13 and Android SDK 36.1. Open the project in Android Studio or run `gradle :app:assembleDebug`.
+Install JDK 17, Gradle 8.13 and Android SDK 36. Run:
 
-## Limitations
+```sh
+gradle :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
+```
 
-Android exposes only cells reported by the modem. Neighboring cells may have incomplete identities, and other operators may not be visible. Refresh requests are rate-limited. Signal measurements do not predict throughput by themselves.
+Android 6.0 (API 23) or newer is required. GitHub Actions produces a debug APK.
 
-## Privacy
+## Permissions and limitations
 
-Cell measurements are processed locally. The application does not require internet access.
+Precise location permission and enabled location services are required by Android to access cell information. No internet permission is declared. Measurements depend on the modem and may be cached or incomplete. This is not an unrestricted operator scanner. Signal strength alone does not determine throughput.
+
+History is opt-in, stored locally, and limited to 5,000 registered-cell samples. The live chart follows the first registered cell reported by the modem; it is not a per-SIM comparison.
+
+See [architecture](docs/architecture.md) for implementation details.
