@@ -21,7 +21,41 @@ import java.util.concurrent.*;
 public final class MainActivity extends AppCompatActivity {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
-    private final List<Integer> samples = new ArrayList<>();
+    private final Map<String, List<Integer>> cellSeries = new LinkedHashMap<>();
+    private final Map<String, List<Integer>> simSeries = new LinkedHashMap<>();
+    private final Map<String, String> labels = new LinkedHashMap<>();
+    private final Map<String, Integer> colors = new LinkedHashMap<>();
+    private final Set<String> hidden = new HashSet<>();
+    private final Map<String, Long> timestamps = new HashMap<>();
+    private int frames;
+    private final int[] palette = {0xff648fff,0xffdc7830,0xff24a68a,0xffb66bd4,0xffd65b78,0xff9b9d35};
+    private int seriesColor(String key) {
+        Integer color = colors.get(key);
+        if (color == null) {
+            int index = colors.size();
+            color = index < palette.length ? palette[index] : android.graphics.Color.HSVToColor(new float[]{(index*137.508f)%360,0.65f,0.85f});
+            colors.put(key,color);
+        }
+        return color;
+    }
+    private void advance(Map<String,List<Integer>> series, Map<String,CellReading> readings) {
+        for (String key : readings.keySet()) {
+            if (!series.containsKey(key) && series.size()<64)
+                series.put(key,new ArrayList<>(Collections.nCopies(Math.min(frames,59),null)));
+        }
+        for (Map.Entry<String,List<Integer>> entry : series.entrySet()) {
+            CellReading r = readings.get(entry.getKey());
+            Long old = timestamps.get(entry.getKey());
+            Integer value = null;
+            if (r != null && r.hasSignal() && (old == null || r.timestamp > old)) {
+                value = r.dbm;
+                timestamps.put(entry.getKey(),r.timestamp);
+            }
+            List<Integer> points = entry.getValue();
+            points.add(value);
+            if (points.size()>60) points.remove(0);
+        }
+    }
     private List<CellReading> cells = new ArrayList<>();
     private LinearLayout content;
     private TelephonyManager radio;
@@ -80,22 +114,29 @@ public final class MainActivity extends AppCompatActivity {
                 List<CellInfo> cached = radio.getAllCellInfo();
                 if (Build.VERSION.SDK_INT < 29) { deliver(cached); return; }
                 List<TelephonyManager> radios = new ArrayList<>();
+                List<String> simKeys = new ArrayList<>();
+                Map<String,String> simNames = new LinkedHashMap<>();
                 if (checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED) {
                     SubscriptionManager subscriptions = getSystemService(SubscriptionManager.class);
                     if (subscriptions != null) {
                         List<SubscriptionInfo> activeSubscriptions = subscriptions.getActiveSubscriptionInfoList();
-                        if (activeSubscriptions != null) for (SubscriptionInfo sub : activeSubscriptions)
+                        if (activeSubscriptions != null) for (SubscriptionInfo sub : activeSubscriptions) {
                             radios.add(radio.createForSubscriptionId(sub.getSubscriptionId()));
+                            String key = "sim:" + sub.getSubscriptionId();
+                            simKeys.add(key);
+                            simNames.put(key,"SIM " + (sub.getSimSlotIndex()+1) + " · " + sub.getCarrierName());
+                        }
                     }
                 }
-                if (radios.isEmpty()) radios.add(radio);
-                collectUpdates(radios, cached);
+                if (radios.isEmpty()) { radios.add(radio); simKeys.add("sim:default"); simNames.put("sim:default","Default subscription"); }
+                collectUpdates(radios, cached, simKeys, simNames);
             } catch (SecurityException e) { fail("Location permission or radio access denied."); }
             catch(RuntimeException e) { fail("Radio information unavailable. Check location services."); }
         });
     }
     @androidx.annotation.RequiresApi(29)
-    private void collectUpdates(List<TelephonyManager> radios, List<CellInfo> cached) {
+    private void collectUpdates(List<TelephonyManager> radios, List<CellInfo> cached, List<String> simKeys, Map<String,String> simNames) {
+        Map<String,CellReading> serving = new LinkedHashMap<>();
         List<CellInfo> merged = new ArrayList<>();
         if (cached != null) merged.addAll(cached);
         int[] remaining = {radios.size()};
@@ -103,12 +144,14 @@ public final class MainActivity extends AppCompatActivity {
         Runnable finish = () -> {
             if (finished[0]) return;
             finished[0] = true;
-            deliver(merged);
+            deliver(merged, serving, simNames);
         };
         handler.postDelayed(() -> {
             if (!worker.isShutdown()) worker.execute(finish);
         }, 4000);
-        for (TelephonyManager manager : radios) {
+        for (int index=0; index<radios.size(); index++) {
+            TelephonyManager manager = radios.get(index);
+            String simKey = simKeys.get(index);
             try {
                 if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
                     if (--remaining[0] == 0) finish.run();
@@ -117,7 +160,15 @@ public final class MainActivity extends AppCompatActivity {
                 manager.requestCellInfoUpdate(worker, new TelephonyManager.CellInfoCallback() {
                     @Override public void onCellInfo(List<CellInfo> info) {
                         if (finished[0]) return;
-                        if (info != null) merged.addAll(info);
+                        if (info != null) {
+                            merged.addAll(info);
+                            CellReading best = null;
+                            for (CellInfo cell : info) if (cell.isRegistered()) {
+                                CellReading r = new CellReading(cell);
+                                if (r.hasSignal() && (best == null || r.dbm > best.dbm)) best = r;
+                            }
+                            if (best != null) serving.put(simKey,best);
+                        }
                         if (--remaining[0] == 0) finish.run();
                     }
                     @Override public void onError(int code, Throwable detail) {
@@ -133,6 +184,9 @@ public final class MainActivity extends AppCompatActivity {
     }
     private void fail(String message) { handler.post(() -> { pending=false; status=message; if(active && page<=2) render(); }); }
     private void deliver(List<CellInfo> info) {
+        deliver(info, Collections.emptyMap(), Collections.emptyMap());
+    }
+    private void deliver(List<CellInfo> info, Map<String,CellReading> serving, Map<String,String> simNames) {
         List<CellReading> next = new ArrayList<>();
         Map<String, CellReading> unique = new LinkedHashMap<>();
         if (info != null) for (CellInfo cell : info) {
@@ -148,9 +202,15 @@ public final class MainActivity extends AppCompatActivity {
         handler.post(() -> {
             pending=false; if(!active) return;
             cells=next; status=next.isEmpty()?"No cells reported. Check location services.":"Radio-reported cells · "+next.size();
+            labels.putAll(simNames);
+            for (Map.Entry<String,CellReading> entry : unique.entrySet())
+                labels.put(entry.getKey(),entry.getValue().technology+" · "+entry.getValue().identity+" · "+entry.getValue().details.split("\\n")[0]);
+            advance(cellSeries,unique);
+            advance(simSeries,serving);
+            frames = Math.min(60,frames+1);
             for(CellReading r:next) if(r.registered && r.hasSignal()) {
                 if(r.timestamp!=lastRecorded) {
-                    lastRecorded=r.timestamp; samples.add(r.dbm); if(samples.size()>60) samples.remove(0);
+                    lastRecorded=r.timestamp;
                     if(prefs.getBoolean("record",false)) worker.execute(()->history.add(r));
                 }
                 break;
@@ -175,6 +235,12 @@ public final class MainActivity extends AppCompatActivity {
     private void heading(String value) { text(value,22).setTypeface(null,android.graphics.Typeface.BOLD); }
     private void button(String title,Runnable action) { MaterialButton b=new MaterialButton(this); b.setText(title); b.setOnClickListener(v->action.run()); content.addView(b); }
     private void separator() { View v=new View(this); v.setBackgroundColor(com.google.android.material.color.MaterialColors.getColor(v,com.google.android.material.R.attr.colorOutlineVariant)); LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,dp(1)); p.setMargins(0,dp(8),0,dp(8)); content.addView(v,p); }
+    private void updateComparison(SignalChart chart) {
+        Map<Integer,List<Integer>> visible = new LinkedHashMap<>();
+        for (Map.Entry<String,List<Integer>> entry : cellSeries.entrySet())
+            if (!hidden.contains(entry.getKey())) visible.put(seriesColor(entry.getKey()),entry.getValue());
+        chart.setLines(visible);
+    }
     private void render() {
         content.removeAllViews();
         if(page==1 || page==2) {
@@ -187,12 +253,33 @@ public final class MainActivity extends AppCompatActivity {
             for (CellReading reading : cells) if (reading.registered) registeredCount++;
             text("Registered: " + registeredCount + " · Other observed: " + (cells.size() - registeredCount), 14);
             if(page==1) {
-                CellReading serving=null; for(CellReading r:cells) if(r.registered){serving=r;break;}
-                text(serving==null?"No registered cell":serving.technology+" · "+CellReading.value(serving.dbm)+" dBm",30);
-                if(serving!=null) { text(serving.identity,14); text(serving.details,14); }
-                separator(); heading("Signal history"); text("Recent registered-cell readings (dBm)",14);
-                SignalChart chart=new SignalChart(this); chart.setSamples(samples); content.addView(chart,new LinearLayout.LayoutParams(-1,dp(200)));
-                text("Measurements may be cached by the modem.",12);
+                for (Map.Entry<String,List<Integer>> entry : simSeries.entrySet()) {
+                    separator();
+                    heading(labels.get(entry.getKey()));
+                    SignalChart simChart = new SignalChart(this);
+                    simChart.setContentDescription(labels.get(entry.getKey())+" signal history");
+                    simChart.setLines(Collections.singletonMap(seriesColor(entry.getKey()),entry.getValue()));
+                    content.addView(simChart,new LinearLayout.LayoutParams(-1,dp(180)));
+                }
+                if (simSeries.isEmpty()) text("Per-SIM readings not available yet.",14);
+                separator(); heading("Cell comparison");
+                text("Signal strength (dBm) · Select cells below",14);
+                SignalChart chart = new SignalChart(this);
+                chart.setContentDescription("Comparison of observed cell signals");
+                updateComparison(chart);
+                content.addView(chart,new LinearLayout.LayoutParams(-1,dp(220)));
+                for (String key : cellSeries.keySet()) {
+                    com.google.android.material.checkbox.MaterialCheckBox check = new com.google.android.material.checkbox.MaterialCheckBox(this);
+                    check.setText(labels.get(key));
+                    check.setButtonTintList(android.content.res.ColorStateList.valueOf(seriesColor(key)));
+                    check.setChecked(!hidden.contains(key));
+                    check.setOnCheckedChangeListener((v,checked) -> {
+                        if (checked) hidden.remove(key); else hidden.add(key);
+                        updateComparison(chart);
+                    });
+                    content.addView(check);
+                }
+                text("Gaps indicate missing or cached readings. SIM charts use the strongest registered cell reported for that subscription.",12);
             } else {
                 for(CellReading r:cells) {
                     text(r.technology+" · "+(r.registered?"Registered":"Not registered")+" · "+CellReading.value(r.dbm)+" dBm",18);
