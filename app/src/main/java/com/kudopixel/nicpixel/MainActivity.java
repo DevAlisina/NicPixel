@@ -73,13 +73,18 @@ public final class MainActivity extends AppCompatActivity {
         pending=true;
         worker.execute(() -> {
             try {
+                if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                    fail("Precise location permission required");
+                    return;
+                }
                 if(Build.VERSION.SDK_INT>=29) {
                     radio.requestCellInfoUpdate(worker,new TelephonyManager.CellInfoCallback() {
                         @Override public void onCellInfo(List<CellInfo> info) { deliver(info); }
                         @Override public void onError(int code,Throwable detail) { fail("Radio update unavailable ("+code+")"); }
                     });
                 } else deliver(radio.getAllCellInfo());
-            } catch(RuntimeException e) { fail("Radio information unavailable. Check location services."); }
+            } catch (SecurityException e) { fail("Location permission or radio access denied."); }
+            catch(RuntimeException e) { fail("Radio information unavailable. Check location services."); }
         });
     }
     private void fail(String message) { handler.post(() -> { pending=false; status=message; if(active && page<=2) render(); }); }
