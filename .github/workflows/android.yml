@@ -33,7 +33,40 @@ jobs:
           printf '%s' "$ANDROID_DEBUG_KEYSTORE_B64" | base64 --decode > "$HOME/.android/debug.keystore"
           keytool -list -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey >/dev/null
       - run: gradle :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
+      - name: Upload lint diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lint-report
+          path: app/build/reports/lint-results-debug.*
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         with:
           name: NicPixel-debug
           path: app/build/outputs/apk/debug/*.apk
+
+  prerelease:
+    needs: build
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: NicPixel-debug
+          path: dist
+      - name: Publish preview APK
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          SIGNING_KEY: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
+        run: |
+          test -n "$SIGNING_KEY" || { echo "Persistent signing key required for publication"; exit 1; }
+          tag="preview-${GITHUB_RUN_NUMBER}"
+          mv dist/app-debug.apk dist/NicPixel-debug.apk
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/NicPixel-debug.apk --clobber
+          else
+            gh release create "$tag" dist/NicPixel-debug.apk --target "$GITHUB_SHA" --title "NicPixel Preview ${GITHUB_RUN_NUMBER}" --prerelease --latest=false --generate-notes
+          fi
