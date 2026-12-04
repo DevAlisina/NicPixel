@@ -91,7 +91,7 @@ public final class MainActivity extends AppCompatActivity {
     private void deliver(List<CellInfo> info) {
         List<CellReading> next = new ArrayList<>();
         if(info!=null) for(CellInfo cell:info) next.add(new CellReading(cell));
-        next.sort((a,b)->Boolean.compare(b.registered,a.registered));
+        Collections.sort(next, (a,b)->Boolean.compare(b.registered,a.registered));
         handler.post(() -> {
             pending=false; if(!active) return;
             cells=next; status=next.isEmpty()?"No cells reported. Check location services.":"Radio-reported cells · "+next.size();
