@@ -22,7 +22,7 @@ final class SignalChart extends View {
             paint.setColor(foreground); paint.setAlpha(160); canvas.drawText(Integer.toString(db), 4*density, y+4*density, paint);
             paint.setAlpha(35); canvas.drawLine(left,y,right,y,paint);
         }
-        paint.setColor(MaterialColors.getColor(this, com.google.android.material.R.attr.colorPrimary));
+        paint.setColor(MaterialColors.getColor(this, androidx.appcompat.R.attr.colorPrimary));
         paint.setStrokeWidth(2*density);
         float px=0, py=0;
         for (int i=0;i<samples.size();i++) {
