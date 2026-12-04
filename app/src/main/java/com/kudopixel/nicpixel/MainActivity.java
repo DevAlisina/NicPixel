@@ -62,7 +62,7 @@ public final class MainActivity extends AppCompatActivity {
     @Override protected void onStop() { active=false; handler.removeCallbacks(tick); super.onStop(); }
     @Override protected void onDestroy() { worker.shutdown(); super.onDestroy(); }
     private boolean permitted() { return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)==PackageManager.PERMISSION_GRANTED; }
-    private void requestPermission() { requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION,Manifest.permission.ACCESS_COARSE_LOCATION},10); }
+    private void requestPermission() { requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION,Manifest.permission.ACCESS_COARSE_LOCATION,Manifest.permission.READ_PHONE_STATE},10); }
     @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] results) {
         super.onRequestPermissionsResult(request,permissions,results); refresh(); render();
     }
@@ -77,20 +77,73 @@ public final class MainActivity extends AppCompatActivity {
                     fail("Precise location permission required");
                     return;
                 }
-                if(Build.VERSION.SDK_INT>=29) {
-                    radio.requestCellInfoUpdate(worker,new TelephonyManager.CellInfoCallback() {
-                        @Override public void onCellInfo(List<CellInfo> info) { deliver(info); }
-                        @Override public void onError(int code,Throwable detail) { fail("Radio update unavailable ("+code+")"); }
-                    });
-                } else deliver(radio.getAllCellInfo());
+                List<CellInfo> cached = radio.getAllCellInfo();
+                if (Build.VERSION.SDK_INT < 29) { deliver(cached); return; }
+                List<TelephonyManager> radios = new ArrayList<>();
+                if (checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED) {
+                    SubscriptionManager subscriptions = getSystemService(SubscriptionManager.class);
+                    if (subscriptions != null) {
+                        List<SubscriptionInfo> activeSubscriptions = subscriptions.getActiveSubscriptionInfoList();
+                        if (activeSubscriptions != null) for (SubscriptionInfo sub : activeSubscriptions)
+                            radios.add(radio.createForSubscriptionId(sub.getSubscriptionId()));
+                    }
+                }
+                if (radios.isEmpty()) radios.add(radio);
+                collectUpdates(radios, cached);
             } catch (SecurityException e) { fail("Location permission or radio access denied."); }
             catch(RuntimeException e) { fail("Radio information unavailable. Check location services."); }
         });
     }
+    @androidx.annotation.RequiresApi(29)
+    private void collectUpdates(List<TelephonyManager> radios, List<CellInfo> cached) {
+        List<CellInfo> merged = new ArrayList<>();
+        if (cached != null) merged.addAll(cached);
+        int[] remaining = {radios.size()};
+        boolean[] finished = {false};
+        Runnable finish = () -> {
+            if (finished[0]) return;
+            finished[0] = true;
+            deliver(merged);
+        };
+        handler.postDelayed(() -> {
+            if (!worker.isShutdown()) worker.execute(finish);
+        }, 4000);
+        for (TelephonyManager manager : radios) {
+            try {
+                if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                    if (--remaining[0] == 0) finish.run();
+                    continue;
+                }
+                manager.requestCellInfoUpdate(worker, new TelephonyManager.CellInfoCallback() {
+                    @Override public void onCellInfo(List<CellInfo> info) {
+                        if (finished[0]) return;
+                        if (info != null) merged.addAll(info);
+                        if (--remaining[0] == 0) finish.run();
+                    }
+                    @Override public void onError(int code, Throwable detail) {
+                        if (!finished[0] && --remaining[0] == 0) finish.run();
+                    }
+                });
+            } catch (SecurityException e) {
+                if (--remaining[0] == 0) finish.run();
+            } catch (RuntimeException e) {
+                if (--remaining[0] == 0) finish.run();
+            }
+        }
+    }
     private void fail(String message) { handler.post(() -> { pending=false; status=message; if(active && page<=2) render(); }); }
     private void deliver(List<CellInfo> info) {
         List<CellReading> next = new ArrayList<>();
-        if(info!=null) for(CellInfo cell:info) next.add(new CellReading(cell));
+        Map<String, CellReading> unique = new LinkedHashMap<>();
+        if (info != null) for (CellInfo cell : info) {
+            CellReading reading = new CellReading(cell);
+            String key = reading.technology + "|" + reading.identity + "|" + cellIdentityKey(cell);
+            CellReading previous = unique.get(key);
+            if (previous == null || reading.timestamp > previous.timestamp ||
+                    (reading.timestamp == previous.timestamp && reading.registered && !previous.registered))
+                unique.put(key, reading);
+        }
+        next.addAll(unique.values());
         Collections.sort(next, (a,b)->Boolean.compare(b.registered,a.registered));
         handler.post(() -> {
             pending=false; if(!active) return;
@@ -105,6 +158,16 @@ public final class MainActivity extends AppCompatActivity {
             if(page<=2) render();
         });
     }
+    private String cellIdentityKey(CellInfo cell) {
+        if (Build.VERSION.SDK_INT >= 30) return cell.getCellIdentity().toString();
+        if (cell instanceof CellInfoLte) return ((CellInfoLte) cell).getCellIdentity().toString();
+        if (cell instanceof CellInfoGsm) return ((CellInfoGsm) cell).getCellIdentity().toString();
+        if (cell instanceof CellInfoWcdma) return ((CellInfoWcdma) cell).getCellIdentity().toString();
+        if (cell instanceof CellInfoCdma) return ((CellInfoCdma) cell).getCellIdentity().toString();
+        if (Build.VERSION.SDK_INT >= 29 && cell instanceof CellInfoNr) return ((CellInfoNr) cell).getCellIdentity().toString();
+        if (Build.VERSION.SDK_INT >= 29 && cell instanceof CellInfoTdscdma) return ((CellInfoTdscdma) cell).getCellIdentity().toString();
+        return cell.toString();
+    }
     private int dp(int n) { return Math.round(n*getResources().getDisplayMetrics().density); }
     private TextView text(String value,int size) {
         TextView t=new TextView(this); t.setText(value); t.setTextSize(size); t.setPadding(0,dp(5),0,dp(5)); content.addView(t); return t;
@@ -117,6 +180,12 @@ public final class MainActivity extends AppCompatActivity {
         if(page==1 || page==2) {
             heading(page==1?"Network overview":"Observed cells"); text(status,14);
             if(!permitted()) { button("Grant location permission",this::requestPermission); return; }
+            if (checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
+                button("Enable multi-SIM monitoring", this::requestPermission);
+            }
+            int registeredCount = 0;
+            for (CellReading reading : cells) if (reading.registered) registeredCount++;
+            text("Registered: " + registeredCount + " · Other observed: " + (cells.size() - registeredCount), 14);
             if(page==1) {
                 CellReading serving=null; for(CellReading r:cells) if(r.registered){serving=r;break;}
                 text(serving==null?"No registered cell":serving.technology+" · "+CellReading.value(serving.dbm)+" dBm",30);
